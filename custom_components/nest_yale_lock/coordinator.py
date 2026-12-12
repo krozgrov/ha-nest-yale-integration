@@ -22,6 +22,7 @@ class NestCoordinator(DataUpdateCoordinator):
         )
         self.api_client = api_client
         self.entry_id = entry_id
+        self.api_client.on_session_expired = self._start_reauth
         self._observer_task = None
         self._observer_healthy = False  # Track if observe stream is working
         self.data = {}
@@ -338,14 +339,18 @@ class NestCoordinator(DataUpdateCoordinator):
             return merged
         except ConfigEntryAuthFailed as err:
             _LOGGER.warning("Authentication failed during refresh_state: %s", err)
-            if self.entry_id:
-                entry = self.hass.config_entries.async_get_entry(self.entry_id)
-                if entry:
-                    self.hass.config_entries.async_start_reauth(entry)
+            self._start_reauth()
             raise
         except Exception as e:
             _LOGGER.error("Failed to update data: %s", e, exc_info=True)
             return self.data
+
+    def _start_reauth(self):
+        """Request fresh credentials for a confirmed Google logout."""
+        if self.entry_id:
+            entry = self.hass.config_entries.async_get_entry(self.entry_id)
+            if entry:
+                entry.async_start_reauth(self.hass)
 
     async def _run_observer(self):
         """Listen for real-time updates."""
@@ -516,10 +521,7 @@ class NestCoordinator(DataUpdateCoordinator):
         except ConfigEntryAuthFailed as err:
             _LOGGER.warning("Authentication failed in observe stream: %s", err)
             self._observer_healthy = False
-            if self.entry_id:
-                entry = self.hass.config_entries.async_get_entry(self.entry_id)
-                if entry:
-                    self.hass.config_entries.async_start_reauth(entry)
+            self._start_reauth()
             return
         except Exception as e:
             _LOGGER.error("Observer failed: %s", e, exc_info=True)

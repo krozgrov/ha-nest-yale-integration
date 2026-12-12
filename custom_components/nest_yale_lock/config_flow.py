@@ -3,6 +3,7 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
 from .api_client import NestAPIClient
+from .auth import TokenUnavailable
 from .const import (
     DOMAIN,
     CONF_ISSUE_TOKEN,
@@ -41,6 +42,8 @@ class NestYaleConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
                 return self.async_create_entry(title="Nest Yale", data=user_input)
 
+            except TokenUnavailable:
+                errors["base"] = "cannot_connect"
             except ValueError as e:
                 _LOGGER.error(f"Invalid credentials: {e}")
                 errors["base"] = "auth_failure"
@@ -72,6 +75,8 @@ class NestYaleConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 )
                 await self.hass.config_entries.async_reload(reauth_entry.entry_id)
                 return self.async_abort(reason="reauth_successful")
+            except TokenUnavailable:
+                errors["base"] = "cannot_connect"
             except ValueError as err:
                 _LOGGER.error("Invalid credentials during reauth: %s", err)
                 errors["base"] = "auth_failure"

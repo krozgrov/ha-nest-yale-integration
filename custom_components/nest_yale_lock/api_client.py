@@ -6,7 +6,7 @@ import asyncio
 import jwt
 from contextlib import nullcontext
 from google.protobuf import any_pb2
-from .auth import NestAuthenticator
+from .auth import NestAuthenticator, SessionExpired, TokenUnavailable
 from .protobuf_handler import NestProtobufHandler
 from .protobuf_compat import (
     load_nest_rpc_pb2,
@@ -205,6 +205,9 @@ class NestAPIClient:
         self.connection = ConnectionShim(self.session)
         self._observe_payload = self._build_observe_payload()
         self._connect_failures = 0
+        self._auth_lock = asyncio.Lock()
+        self._closed = False
+        self.on_session_expired = None
         self._reauth_task = None
         self._auth_failure_raises = bool(auth_failure_raises)
         self._legacy_name_overrides = {}
@@ -436,30 +439,18 @@ class NestAPIClient:
             _LOGGER.debug("Exiting async_setup")
 
     async def authenticate(self):
-        _LOGGER.debug("Authenticating with Nest API")
-        try:
-            self.auth_data = await self.authenticator.authenticate(self.session)
-            if _LOGGER.isEnabledFor(logging.DEBUG):
-                _LOGGER.debug(
-                    "Auth data keys received: %s",
-                    list(self.auth_data.keys()) if isinstance(self.auth_data, dict) else type(self.auth_data),
-                )
-            if not self.auth_data or "access_token" not in self.auth_data:
-                # Check if the error was due to cookie expiration
-                error_msg = "Invalid authentication data received"
-                auth_failure = False
-                last_error = getattr(self.authenticator, "_last_error", None)
-                if last_error:
-                    last_error_msg = str(last_error)
-                    if "Cookie expired" in last_error_msg or "USER_LOGGED_OUT" in last_error_msg:
-                        error_msg = last_error_msg
-                        auth_failure = True
-                    elif isinstance(last_error, ValueError):
-                        error_msg = last_error_msg
-                        auth_failure = True
-                if auth_failure and self._auth_failure_raises:
-                    raise ConfigEntryAuthFailed(error_msg)
-                raise ValueError(error_msg)
+        async with self._auth_lock:
+            if self._closed:
+                raise TokenUnavailable("Client closed")
+            try:
+                auth_data = await self.authenticator.authenticate(self.session)
+            except SessionExpired as err:
+                if self._auth_failure_raises:
+                    raise ConfigEntryAuthFailed(str(err)) from err
+                raise
+            if self._closed:
+                raise TokenUnavailable("Client closed")
+            self.auth_data = auth_data
             self.access_token = self.auth_data["access_token"]
             self.transport_url = self.auth_data.get("urls", {}).get("transport_url")
             id_token = self.auth_data.get("id_token")
@@ -487,7 +478,7 @@ class NestAPIClient:
                     "No id_token in auth_data; derived user_id=%s from access token (may be None)",
                     self._user_id,
                 )
-            _LOGGER.info(f"Authenticated with access_token: {self.access_token[:10]}..., user_id: {self._user_id}, structure_id: {self._structure_id}")
+            _LOGGER.debug("Nest token exchange succeeded")
             # IMPORTANT: Do NOT block authentication on refresh_state().
             #
             # refresh_state() is a streaming call that can take up to API_TIMEOUT_SECONDS
@@ -503,26 +494,13 @@ class NestAPIClient:
             except asyncio.TimeoutError:
                 _LOGGER.debug("StructureId fetch timed out after 5s; will continue without explicit structure_id")
             except Exception as e:
-                _LOGGER.debug("StructureId fetch failed (continuing): %s", e)
+                _LOGGER.debug("StructureId fetch failed (continuing): %s", type(e).__name__)
             self.current_state["structure_id"] = self._structure_id
+            if self._closed:
+                return
             self._schedule_legacy_name_refresh("auth")
             # Schedule preemptive re-auth
             self._schedule_reauth()
-        except Exception as e:
-            _LOGGER.error(f"Authentication failed: {e}", exc_info=True)
-            if isinstance(e, ConfigEntryAuthFailed):
-                await self.close()
-                raise
-            error_msg = str(e)
-            auth_failure = False
-            if isinstance(e, ValueError) and (
-                "Cookie expired" in error_msg or "USER_LOGGED_OUT" in error_msg
-            ):
-                auth_failure = True
-            await self.close()
-            if auth_failure and self._auth_failure_raises:
-                raise ConfigEntryAuthFailed(error_msg) from e
-            raise
 
     async def fetch_structure_id(self):
         """Mimic Homebridge's REST call to get structureId."""
@@ -662,6 +640,7 @@ class NestAPIClient:
                         )
                         try:
                             await self.authenticate()
+                            headers["Authorization"] = f"Basic {self.access_token}"
                         except ConfigEntryAuthFailed:
                             raise
                         except Exception as auth_err:
@@ -819,6 +798,8 @@ class NestAPIClient:
                     # Remember the working URL (though we only have one now)
                     self.transport_url = base_url
                     break  # Exit candidate loop
+                except ConfigEntryAuthFailed:
+                    raise
                 except asyncio.TimeoutError:
                     elapsed = asyncio.get_event_loop().time() - last_data_time
                     _LOGGER.warning(
@@ -1253,13 +1234,14 @@ class NestAPIClient:
         return await self.send_command(cmd_any, device_id, structure_id=self._structure_id)
 
     async def close(self):
+        self._closed = True
+        task, self._reauth_task = self._reauth_task, None
+        if task and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         if self.connection and self.connection.connected:
             await self.connection.close()
             _LOGGER.debug("NestAPIClient connection closed")
-        # Cancel preemptive reauth task if running
-        if self._reauth_task and not self._reauth_task.done():
-            self._reauth_task.cancel()
-            self._reauth_task = None
         if self._legacy_name_task and not self._legacy_name_task.done():
             self._legacy_name_task.cancel()
             self._legacy_name_task = None
@@ -1718,25 +1700,31 @@ class NestAPIClient:
         return metadata
 
     def _schedule_reauth(self):
-        # Cancel existing timer
-        if self._reauth_task and not self._reauth_task.done():
+        """Only a successful exchange or a retry may start a renewal timer."""
+        if self._closed:
+            return
+        if self._reauth_task and self._reauth_task is not asyncio.current_task():
             self._reauth_task.cancel()
+        self._reauth_task = asyncio.create_task(self._renew_token())
 
-        async def _timer():
+    async def _renew_token(self):
+        delay = API_GOOGLE_REAUTH_MINUTES * 60
+        retry = 60
+        while not self._closed:
+            await asyncio.sleep(delay)
             try:
-                await asyncio.sleep(API_GOOGLE_REAUTH_MINUTES * 60)
-                _LOGGER.info("Preemptive reauthentication timer fired; renewing token")
-                await self.authenticate()
-            except asyncio.CancelledError:
-                pass
-            except Exception as e:
-                _LOGGER.warning(f"Preemptive reauthentication failed: {e}")
-            finally:
-                # Reschedule for the next cycle if not closed
-                if self.session and not self.session.closed:
-                    self._schedule_reauth()
-
-        self._reauth_task = asyncio.create_task(_timer())
+                await self.authenticate()  # Success schedules the next normal renewal.
+                return
+            except (ConfigEntryAuthFailed, SessionExpired):
+                _LOGGER.warning("Google reported no active session during renewal")
+                if self.on_session_expired and not self._closed:
+                    self.on_session_expired()
+                return
+            except Exception as err:
+                reason = str(err) if isinstance(err, TokenUnavailable) else type(err).__name__
+                delay = retry
+                retry = min(2 * retry, 900)
+                _LOGGER.warning("Token renewal failed (%s), retrying in %ss", reason, delay)
 
     def _note_connect_failure(self, err: Exception):
         # Increment on typical connection failures

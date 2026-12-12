@@ -307,8 +307,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     cookies = entry.data.get("cookies")
 
     if not issue_token or not cookies:
-        _LOGGER.error("Missing required authentication credentials: issue_token=%s, cookies=%s",
-                      issue_token, cookies)
+        _LOGGER.error("Missing required authentication credentials")
         return False
 
     try:
