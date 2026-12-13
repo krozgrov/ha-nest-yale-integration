@@ -4,125 +4,128 @@
 
 # Google Nest x Yale Lock Integration for Home Assistant
 
-An integration for Home Assistant that connects your Google Nest x Yale Lock, enabling control directly from Home Assistant using reverse-engineered protobuf messaging.
+Lock and unlock your Google Nest x Yale Lock from Home Assistant, check the battery and tamper sensors, and use lock activity in automations.
+
+---
 
 ## Sponsor
 
-A lot of effort is going into this integration. So if you can afford it and want to support me:
+If you find this integration useful, consider supporting development.
 
 <a href="https://www.buymeacoffee.com/krozgrov" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" style="height: 60px !important;width: 217px !important;" ></a>
 
-## Features
+---
 
-- Real-time Yale lock state via Nest Observe stream (with fallback refresh)
-- Manual lock / unlock commands
-- Battery level sensor with percentage display
-- Last action sensor (Physical/Keypad/Remote, etc.)
-- Auto-Lock switch and Auto-Lock duration selector
-- Tamper binary sensor
-- Serial number and firmware shown in the Device Info card
-- Options: stale state timeout + masked debug attributes
-- Translated entity names (no hardcoded English labels)
+## 2026.12.12b1 – Token renewal and sign-in prompts (Beta)
 
-## Status
+- Retry rate limits, network failures and temporary Google or Nest errors with increasing delays.
+- Ask for fresh credentials when Google reports that the session has ended. An earlier logout no longer causes a later network error to appear as expired credentials.
+- Stop scheduled token renewals when Home Assistant unloads the integration.
 
-Core lock and unlock commands work reliably, and state updates are handled via an Observe stream with automatic reconnection, fallback refresh, and reauthentication support.
+To test the [beta](https://github.com/krozgrov/ha-nest-yale-integration/releases/tag/2026.12.12b1), select `2026.12.12b1` in HACS and restart Home Assistant. If sign-in prompts return, report how long the session lasted in [issue #36](https://github.com/krozgrov/ha-nest-yale-integration/issues/36). Leave out cookies, tokens, URLs and full logs.
 
-> **Note**: This integration depends on reverse-engineered protobuf messages from the [Homebridge Nest Plugin](https://github.com/chrisjshull/homebridge-nest). While the core functionality is stable, some advanced features may be limited due to incomplete protobuf message mappings.
+---
 
-Latest stable release: `2026.12.11`.
+## 2026.12.11 – Integration icons (Latest stable)
 
-Release `2026.12.11` adds integration icons for Home Assistant 2026.3 and later. Restart Home Assistant after updating.
+- Add standard and high-resolution icons for Home Assistant 2026.3 and later.
 
-Release `2026.11.16` makes protobuf type URL normalization explicit and limits GitHub Actions token permissions, resolving all four CodeQL alerts. Protobuf decoding behavior is preserved. Restart Home Assistant after updating.
+Update to [2026.12.11](https://github.com/krozgrov/ha-nest-yale-integration/releases/tag/2026.12.11) through HACS and restart Home Assistant.
 
-Release `2026.10.25` updates device-registry lookups for Home Assistant 2026.8 and later, addressing the `async_get_device` deprecation warning while retaining compatibility with older supported Home Assistant versions. Restart Home Assistant after updating.
+---
 
-Release `2026.10.07` fixes state refresh failures on Home Assistant 2026.10 by replacing removed protobuf field descriptor checks. Restart Home Assistant after updating.
+# **Nest x Yale Lock Features**
 
-## Release 2026.09.28 - Lock action user IDs and automation events
+- Lock and unlock from Home Assistant.
+- Turn Auto-Lock on or off and select the delay.
+- Check the battery percentage and tamper status.
+- See whether the last action came from the keypad, a physical turn or a remote command.
+- Find the serial number and firmware version in **Device Info**.
+- View translated entity names in supported languages.
 
-Release `2026.09.28` adds the acting user ID to each lock's Last Action sensor and a `nest_yale_lock_action` event for newly timestamped completed actions. Restart Home Assistant after updating.
+### **Area Assignments**
 
-The Last Action sensor's `user_id` attribute identifies the actor. Its `code_users` attribute maps PIN slot numbers to user IDs without exposing passcode digits. The `agent_id` attribute reports the raw acting agent from Nest; for app or remote actions where Nest omits the originator, `user_id` falls back to the agent when it is a user. The event includes `device_id`, `method`, `user_id`, `agent_id`, and `timestamp`. The first observed action after startup establishes the event baseline; subsequent newly timestamped actions fire an event, even if the same user unlocks twice.
+Assign the lock to an area in Home Assistant. The integration keeps your choice and never creates areas from Nest locations. The lock entity’s `where_label` attribute shows the Nest location when available.
 
-## Release 2026.04.06 - Native Nest coexistence hotfix
+---
 
-- Fixes the native Home Assistant Nest import collision caused by vendored `google.rpc` descriptors.
-- Gateway v1 protobufs now use the runtime-installed `google.rpc.status_pb2` module so Home Assistant core and this integration share a single `google/rpc/status.proto` descriptor pool.
-- Shared protobuf reuse remains limited to overlapping `nest.*` / `weave.*` modules.
-- Removes unsupported guest passcode feature claims from this README until that workflow is validated end-to-end.
+# **Installation**
 
-## Release 2026.03.28 - Area ownership and reliability fixes
+## Prerequisites
 
-- Home Assistant now owns final area placement for Nest Yale devices.
-- The integration no longer creates Home Assistant areas or reassigns devices from Nest `where_label`.
-- Shared protobuf imports now avoid duplicate descriptor collisions when another custom integration ships the same Nest/Weave schemas.
-- Firmware metadata now normalizes additional field aliases so the Home Assistant Device Info card shows the correct firmware version.
-- Companion entities now populate faster at startup and avoid lingering temporary unavailable states.
+1. A working Home Assistant installation.
+2. A Google account with access to your lock at [home.nest.com](https://home.nest.com/).
 
-## Current Area Behavior
+---
 
-- Home Assistant owns final area assignment for Nest Yale devices.
-- The integration does not create Home Assistant areas or overwrite manual area placement from Nest `where_label`.
-- Nest `where_label` remains available in entity attributes so the app-side location is still visible for reference.
+## Manual Installation
 
-## Known Limitations
+1. Download the source ZIP from the [stable release](https://github.com/krozgrov/ha-nest-yale-integration/releases/latest).
+2. Extract the archive and copy the entire `custom_components/nest_yale_lock` folder into your Home Assistant configuration directory. The manifest should be at `custom_components/nest_yale_lock/manifest.json` under that directory.
+3. Restart Home Assistant.
 
-- Logs may show `DecodeError in StreamBody: Error parsing message with type 'nest.rpc.StreamBody'` due to incomplete protobuf decoding. This is **harmless** and does not affect functionality.
-- API response formats and authentication flows may change, potentially causing breaking updates.
+---
 
-## Installation
+## HACS Installation
 
-You can install the **Google Nest x Yale Lock** integration either via **HACS** or by **manual copy**.
+1. Open **HACS → Integrations**.
+2. Select **⋮ → Custom repositories**.
+3. Add `https://github.com/krozgrov/ha-nest-yale-integration` under **Integration**.
+4. Search for **Google Nest x Yale** and select **Download**.
+5. Restart Home Assistant.
 
-### Option 1 — Install via HACS (Recommended)
+---
 
-1. **Add the Custom Repository**
-   - In Home Assistant, open **HACS → Integrations → ⋮ (three dots) → Custom Repositories**.
-   - Add the repository URL:
-     ```
-     https://github.com/krozgrov/ha-nest-yale-integration
-     ```
-   - Select **Integration** as the category and click **Add**.
+# **Configuration**
 
-2. **Install the Integration**
-   - Search for **Nest Yale Lock** in HACS and click **Download**.
-   - Once installed, restart Home Assistant.
+## Setup
 
-### Option 2 — Manual Installation
+1. Go to **Settings → Devices & Services → Add Integration**.
+2. Search for **Google Nest x Yale**.
+3. Enter both values from the same Nest web session.
+   - **Issue Token URL** — the full request URL containing `iframerpc?action=issueToken`.
+   - **Cookies** — the complete value of the request’s `Cookie` header.
+4. Submit the form and check that the lock appears under **Devices & Services**.
 
-1. Copy the custom component folder into your Home Assistant configuration directory:
-2. Restart Home Assistant to load the integration.
+Keep both values private. If Home Assistant asks you to sign in again, provide a fresh pair from the same session.
 
-### Configuration
+## Options
 
-1. Go to **Settings → Devices & Services → Add Integration → Google Nest x Yale Lock**.
-2. Provide:
-- **Issue token URL** – the `iframerpc?action=issueToken` URL captured from your Nest web session.
-- **Cookies** – the raw cookie header string copied from your browser (e.g.  
-  `__Secure-3PSID=…; __Host-3PLSID=…`).
-3. Complete the setup wizard.
+- **Stale state timeout** controls how long the lock can go without an update before Home Assistant marks it unavailable.
+- **Debug attributes** add masked diagnostic information to entity attributes.
 
-The integration will automatically reuse the same headers and protobuf payloads as the standalone test client.
+## Verify Installation
 
-### Options (Optional)
+Check for the Battery, Last Action, Tamper, Auto-Lock and Auto-Lock Duration entities. When you can observe the door, test `lock.lock` and `lock.unlock` and confirm that the displayed state follows the lock.
 
-After setup, open the integration options to:
-- Configure the stale-state timeout (unavailable after inactivity)
-- Enable masked debug attributes (diagnostics only)
+---
 
-### Verify Installation
+# **API Details**
 
-After onboarding:
-- Ensure the lock entity appears under **Devices & Services**.
-- Test operation using:
-- `lock.lock`
-- `lock.unlock`
-service calls.
- - Verify entities: Battery sensor, Last Action sensor, Tamper binary sensor, Auto-Lock switch, Auto-Lock Duration select.
+The integration uses reverse-engineered Nest protobuf messages. The Observe stream delivers real-time updates. If the stream stalls, the integration attempts to reconnect and refresh the lock state.
 
-## Maintainer Prerelease Workflow
+Changes to Nest’s API or Google’s sign-in flow can interrupt updates. Some messages may produce a `DecodeError` for `nest.rpc.StreamBody`. If the lock stops updating, include the error name in your report.
+
+---
+
+# **Lock Action Events**
+
+Use `nest_yale_lock_action` as an event trigger in Home Assistant. The first action observed after startup sets the baseline. Each completed action with a newer timestamp fires an event, even when the same user unlocks twice.
+
+Each event includes `device_id`, `method`, `user_id`, `agent_id` and `timestamp`.
+
+### Last Action Sensor
+
+| Attribute | Meaning |
+|---|---|
+| `user_id` | The ID of the user who acted. If Nest omits the originator for a remote action, the integration uses the agent ID when it identifies a user. |
+| `agent_id` | The acting agent reported by Nest. |
+| `code_users` | PIN slot numbers mapped to user IDs. Passcode digits stay private. |
+
+---
+
+<details>
+<summary>Maintainer prerelease workflow</summary>
 
 For local development, create a virtual environment and install the test dependencies:
 
@@ -143,11 +146,36 @@ python -m venv .venv
    scripts/cut_prerelease.sh <tag> release-notes/<tag>.md <target_branch>
    ```
 
-## License
+The script also deletes older releases and tags according to the retention settings in `baseline.config.json`. Review those settings before running it.
 
-This project is licensed under the MIT License.
+</details>
 
-## Acknowledgements
+---
+
+# Acknowledgements
 
 - Thanks to [@chrisjshull](https://github.com/chrisjshull) and contributors of the [Homebridge Nest Plugin](https://github.com/chrisjshull/homebridge-nest) for foundational protocol insights.
 - Thanks to [BarelyFunctionalCode](https://github.com/BarelyFunctionalCode) for the time spent decoding the Nest protobuf streams—this integration would not function without that reverse-engineering work.
+
+---
+
+# License
+
+MIT License – see [LICENSE](LICENSE) for details.
+
+---
+
+# Support
+
+[Open an issue](https://github.com/krozgrov/ha-nest-yale-integration/issues) for bugs or feature requests. Include your Home Assistant version, integration version and steps to reproduce the problem.
+
+To enable debug logging, merge the following settings into `configuration.yaml` and restart Home Assistant.
+
+```yaml
+logger:
+  default: warning
+  logs:
+    custom_components.nest_yale_lock: debug
+```
+
+Turn debug logging off after troubleshooting. Remove cookies, tokens, request URLs and personal identifiers before sharing any excerpts.
