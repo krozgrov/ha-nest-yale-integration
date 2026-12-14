@@ -16,14 +16,32 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
-def _mask(value: str, keep: int = 4) -> str:
-    """Mask sensitive values for logging (keep first/last few chars)."""
+class SessionExpired(ValueError):
+    """Google explicitly reported that the browser session ended."""
+
+
+class TokenUnavailable(Exception):
+    """The token exchange failed without evidence of an expired session."""
+
+
+async def _read_token_response(response, provider, key):
+    """Return validated token data without exposing response bodies in errors."""
+    status = response.status
+    if status != 200 and not (provider == "Google" and status in (400, 401, 403)):
+        raise TokenUnavailable(f"{provider} HTTP {status}")
     try:
-        if not value or len(value) <= keep * 2:
-            return "***"
-        return f"{value[:keep]}***{value[-keep:]}"
-    except Exception:
-        return "***"
+        data = await response.json()
+    except (ValueError, aiohttp.ClientError):
+        raise TokenUnavailable(f"{provider} HTTP {status}, unreadable response") from None
+    if not isinstance(data, dict):
+        raise TokenUnavailable(f"{provider} HTTP {status}, unexpected response")
+    if provider == "Google" and not data.get(key):
+        if data.get("error") == "USER_LOGGED_OUT" or "No active session" in str(data.get("detail", "")):
+            raise SessionExpired("Google reported no active session")
+    if status != 200 or not isinstance(data.get(key), str) or not data[key].strip():
+        raise TokenUnavailable(f"{provider} HTTP {status}, missing token")
+    return data
+
 
 class NestAuthenticator:
     """Handles authentication with Google for Nest integration."""
@@ -41,7 +59,6 @@ class NestAuthenticator:
         self.access_token = None
         # also capture id_token from Google response
         self.id_token = None
-        self._last_error = None  # Store last error for better error messages
         _LOGGER.debug("NestAuthenticator initialized")
 
     @staticmethod
@@ -74,10 +91,9 @@ class NestAuthenticator:
                     result = await response.json()
                     if "refresh_token" in result:
                         return result["refresh_token"]
-                    else:
-                        raise ValueError(f"Error retrieving refresh token: {result.get('error_description', result)}")
+                    _LOGGER.error("Refresh token missing (HTTP %s)", response.status)
             except Exception as e:
-                _LOGGER.error(f"Failed to get refresh token: {e}")
+                _LOGGER.error("Failed to get refresh token: %s", type(e).__name__)
                 return None
 
     async def authenticate(self, session=None):
@@ -102,57 +118,16 @@ class NestAuthenticator:
         try:
             for attempt in range(3):
                 try:
-                    # Step 1: Fetch Google access token
-                    if _LOGGER.isEnabledFor(logging.DEBUG):
-                        _LOGGER.debug(
-                            "Attempting to fetch Google token with issue_token: %s",
-                            _mask(str(self.issue_token)),
-                        )
-                        _LOGGER.debug("Using cookies keys: %s", list(self.cookies.keys()))
-                    _LOGGER.debug("Sending GET request...")
+                    provider = "Google"
                     async with session.get(
                         self.issue_token,
                         headers=headers,
                         cookies=self.cookies,
-                        timeout=aiohttp.ClientTimeout(total=API_TIMEOUT_SECONDS)
+                        timeout=aiohttp.ClientTimeout(total=API_TIMEOUT_SECONDS),
                     ) as resp:
-                        _LOGGER.debug(f"Response received: {resp.status}")
-                        if resp.status != 200:
-                            raise ValueError(f"HTTP error: {resp.status} - {await resp.text()}")
-                        raw_response = await resp.text()
-                        if _LOGGER.isEnabledFor(logging.DEBUG):
-                            _LOGGER.debug("Google response status=200, length=%d", len(raw_response))
-                        try:
-                            _LOGGER.debug("Parsing JSON...")
-                            google_data = await resp.json()
-                        except ValueError as e:
-                            _LOGGER.error(f"Failed to parse Google response as JSON: {e} - Raw response: {raw_response}")
-                            raise ValueError(f"Google response not valid JSON: {raw_response}")
-                        _LOGGER.debug("JSON parsed, google_data type: %s", type(google_data))
-                        if google_data is None or not isinstance(google_data, dict):
-                            _LOGGER.error(f"Invalid Google response (None or not a dict): {raw_response}")
-                            raise ValueError(f"Google response is not a valid JSON dict: {raw_response}")
-                        if _LOGGER.isEnabledFor(logging.DEBUG):
-                            _LOGGER.debug("Google response keys: %s", list(google_data.keys()))
-                        google_token = google_data.get("access_token")
-                        # capture Google's ID token for downstream structureId lookup
-                        self.id_token = google_data.get("id_token")
-                        if not google_token:
-                            error_msg = google_data.get("error", "Unknown error")
-                            error_detail = google_data.get("detail", "No details provided")
-                            
-                            # Check for cookie expiration / session expiration
-                            if "USER_LOGGED_OUT" in error_msg or "No active session" in error_detail:
-                                raise ValueError(
-                                    "Cookie expired: Your Google session has expired. "
-                                    "Please re-obtain your cookies from the browser. "
-                                    "See the integration documentation for instructions. "
-                                    f"Error: {error_msg} - {error_detail}"
-                                )
-                            
-                            raise ValueError(f"No Google access token received: {error_msg} - {error_detail}")
-
-                    # Step 2: Exchange for Nest JWT
+                        google_data = await _read_token_response(resp, provider, "access_token")
+                    google_token = google_data["access_token"]
+                    provider = "Nest"
                     nest_url = "https://nestauthproxyservice-pa.googleapis.com/v1/issue_jwt"
                     nest_headers = {
                         "Authorization": f"Bearer {google_token}",
@@ -176,65 +151,25 @@ class NestAuthenticator:
                         json=nest_data,
                         timeout=aiohttp.ClientTimeout(total=API_TIMEOUT_SECONDS)
                     ) as nest_resp:
-                        _LOGGER.debug(f"Nest response received: {nest_resp.status}")
-                        if nest_resp.status != 200:
-                            raise ValueError(f"Nest HTTP error: {nest_resp.status} - {await nest_resp.text()}")
-                        raw_nest_response = await nest_resp.text()
-                        if _LOGGER.isEnabledFor(logging.DEBUG):
-                            _LOGGER.debug("Nest response status=200, length=%d", len(raw_nest_response))
-                        try:
-                            result = await nest_resp.json()
-                        except ValueError as e:
-                            _LOGGER.error(f"Failed to parse Nest response as JSON: {e} - Raw response: {raw_nest_response}")
-                            raise ValueError(f"Nest response not valid JSON: {raw_nest_response}")
-                        if result is None or not isinstance(result, dict):
-                            _LOGGER.error(f"Invalid Nest response (None or not a dict): {raw_nest_response}")
-                            raise ValueError(f"Nest response is not a valid JSON dict: {raw_nest_response}")
-                        if _LOGGER.isEnabledFor(logging.DEBUG):
-                            _LOGGER.debug("Nest response keys: %s", list(result.keys()))
-                        self.access_token = result.get("jwt")
-                        if not self.access_token:
-                            raise ValueError("No Nest JWT received from nestauthproxyservice")
-
-                    _LOGGER.debug("Authenticated successfully with JWT token")
+                        result = await _read_token_response(nest_resp, provider, "jwt")
+                    self.access_token = result["jwt"]
+                    self.id_token = google_data.get("id_token")
                     return {
                         "access_token": self.access_token,
                         "id_token": self.id_token,
                         "userid": "unknown",
-                        "urls": {"transport_url": f"https://{PRODUCTION_HOSTNAME['api_hostname']}"}
+                        "urls": {"transport_url": f"https://{PRODUCTION_HOSTNAME['api_hostname']}"},
                     }
-
-                except aiohttp.ClientError as e:
-                    _LOGGER.error(f"Request error on attempt {attempt + 1}: {e}")
-                    if attempt < 2:
-                        _LOGGER.warning(f"Retrying in {API_AUTH_FAIL_RETRY_DELAY_SECONDS} seconds...")
-                        await asyncio.sleep(API_AUTH_FAIL_RETRY_DELAY_SECONDS)
-                    else:
-                        return None
-                except ValueError as e:
-                    self._last_error = e  # Store error for better error messages upstream
-                    _LOGGER.error(f"Value error on attempt {attempt + 1}: {e}")
-                    # If it's a cookie expiration error, don't retry - user needs to update cookies
-                    if "Cookie expired" in str(e) or "USER_LOGGED_OUT" in str(e):
-                        _LOGGER.error(
-                            "Authentication failed due to expired cookies. "
-                            "User must re-obtain cookies from browser. See documentation."
-                        )
-                        return None
-                    if attempt < 2:
-                        _LOGGER.warning(f"Retrying in {API_AUTH_FAIL_RETRY_DELAY_SECONDS} seconds...")
-                        await asyncio.sleep(API_AUTH_FAIL_RETRY_DELAY_SECONDS)
-                    else:
-                        return None
-                except Exception as e:
-                    self._last_error = e  # Store error for better error messages upstream
-                    _LOGGER.error(f"Unexpected error on attempt {attempt + 1}: {type(e).__name__}: {e}")
-                    return None
-
-            _LOGGER.error("All authentication attempts failed")
-            return None
-
+                except SessionExpired:
+                    raise
+                except (TokenUnavailable, aiohttp.ClientError, asyncio.TimeoutError, ValueError) as err:
+                    # Network exceptions can contain the full issueToken URL.
+                    reason = str(err) if isinstance(err, TokenUnavailable) else f"{provider} {type(err).__name__}"
+                    if attempt == 2:
+                        raise TokenUnavailable(reason) from None
+                    delay = API_AUTH_FAIL_RETRY_DELAY_SECONDS * 2**attempt
+                    _LOGGER.warning("Token exchange failed (%s), retrying in %ss", reason, delay)
+                    await asyncio.sleep(delay)
         finally:
             if own_session:
                 await session.close()
-                _LOGGER.debug("Authenticator session closed")

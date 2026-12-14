@@ -25,6 +25,7 @@
       "unknown_error": "Unknown error. Check logs for details."
     },
     "error": {
+      "cannot_connect": "Could not obtain a token from Google or Nest. Try again later.",
       "auth_failure": "Authentication failed. Please verify the Issue Token URL and Cookies.",
       "unknown_error": "Unknown error. Check logs for details."
     }

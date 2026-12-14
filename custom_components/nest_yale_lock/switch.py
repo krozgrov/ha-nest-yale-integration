@@ -4,6 +4,7 @@ import logging
 from homeassistant.components.switch import SwitchEntity, SwitchEntityDescription
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -73,7 +74,9 @@ class NestYaleAutoRelockSwitch(NestYaleEntity, SwitchEntity):
     async def async_turn_on(self, **kwargs) -> None:
         duration = self._device_data.get("auto_relock_duration")
         if duration is None:
-            duration = 60
+            raise HomeAssistantError(
+                "Wait for the lock to report its auto-lock duration before enabling it."
+            )
         await self._coordinator.api_client.update_bolt_lock_settings(
             self._device_id,
             auto_relock_on=True,

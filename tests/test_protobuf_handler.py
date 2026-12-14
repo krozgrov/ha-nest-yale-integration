@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import types
 import unittest
+from unittest.mock import patch
 
 try:
     from google.protobuf.any_pb2 import Any  # noqa: F401
@@ -44,6 +45,21 @@ class TestProtobufHandler(unittest.TestCase):
         if not HAS_PROTOBUF:
             self.skipTest("google.protobuf runtime is required")
         self.handler = NestProtobufHandler()
+
+    def test_pin_only_update_preserves_unlocked_state_and_discards_digits(self):
+        trait = PROTOBUF_HANDLER.weave_security_pb2.UserPincodesSettingsTrait()
+        trait.userPincodes[1].pincode = b"987654"
+        message = Any()
+        message.Pack(trait)
+        updates = {"DEVICE_1": {trait.DESCRIPTOR.full_name: [{"any_msg": message}]}}
+        with patch.object(self.handler, "_parse_v2_observe", return_value=updates):
+            result = self.handler._process_v2_observe(b"test")
+        change = result["yale"]["DEVICE_1"]
+        self.assertNotIn("bolt_locked", change)
+        self.assertNotIn("actuator_state", change)
+        self.assertFalse(({"bolt_locked": False} | change)["bolt_locked"])
+        self.assertNotIn("987654", str(result))
+        self.assertTrue(next(iter(result["all_traits"].values()))["data"]["user_pincodes"]["1"]["has_passcode"])
 
     def test_normalize_any_type_preserves_payload_and_unpacking(self) -> None:
         trait = PROTOBUF_HANDLER.weave_security_pb2.BoltLockTrait()

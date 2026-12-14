@@ -6,6 +6,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import (
     ConfigEntryNotReady,
@@ -20,10 +21,6 @@ from .const import (
     DEFAULT_DEBUG_ATTRIBUTES,
     DEFAULT_STALE_STATE_MAX_SECONDS,
     SERVICE_RESET_CONNECTION,
-    SERVICE_SET_GUEST_PASSCODE,
-    SERVICE_DELETE_GUEST_PASSCODE,
-    DEFAULT_MIN_PASSCODE_LENGTH,
-    DEFAULT_MAX_PASSCODE_LENGTH,
 )
 from .api_client import NestAPIClient
 from .coordinator import NestCoordinator
@@ -36,24 +33,6 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 SERVICE_RESET_CONNECTION_SCHEMA = vol.Schema(
     {
         vol.Optional("entry_id"): cv.string,
-    }
-)
-
-SERVICE_SET_GUEST_PASSCODE_SCHEMA = vol.Schema(
-    {
-        vol.Optional("entry_id"): cv.string,
-        vol.Optional("device_id"): cv.string,
-        vol.Required("guest_user_id"): cv.string,
-        vol.Required("passcode"): cv.string,
-        vol.Optional("enabled", default=True): cv.boolean,
-    }
-)
-
-SERVICE_DELETE_GUEST_PASSCODE_SCHEMA = vol.Schema(
-    {
-        vol.Optional("entry_id"): cv.string,
-        vol.Optional("device_id"): cv.string,
-        vol.Required("guest_user_id"): cv.string,
     }
 )
 
@@ -140,64 +119,6 @@ def _resolve_target_coordinators(
     return coordinators
 
 
-def _resolve_target_device_ids(
-    coordinator: NestCoordinator,
-    requested_device_id: str | None,
-) -> list[str]:
-    """Resolve device ids for a coordinator and optional device filter."""
-    data = coordinator.data if isinstance(coordinator.data, dict) else {}
-    lock_ids = [device_id for device_id, device in data.items() if isinstance(device, dict)]
-    if requested_device_id:
-        if requested_device_id not in lock_ids:
-            raise HomeAssistantError(
-                f"Device id '{requested_device_id}' was not found in this config entry."
-            )
-        return [requested_device_id]
-    if len(lock_ids) == 1:
-        return lock_ids
-    if not lock_ids:
-        raise HomeAssistantError("No lock devices are available yet; wait for initial sync.")
-    raise HomeAssistantError(
-        "Multiple lock devices found. Provide device_id to target a specific lock."
-    )
-
-
-def _passcode_limits(device_data: dict | None) -> tuple[int, int]:
-    """Determine valid passcode length bounds for a device."""
-    min_len = DEFAULT_MIN_PASSCODE_LENGTH
-    max_len = DEFAULT_MAX_PASSCODE_LENGTH
-    if isinstance(device_data, dict):
-        traits = device_data.get("traits", {})
-        if isinstance(traits, dict):
-            caps = traits.get("UserPincodesCapabilitiesTrait", {})
-            if isinstance(caps, dict):
-                cap_min = caps.get("min_pincode_length")
-                cap_max = caps.get("max_pincode_length")
-                if isinstance(cap_min, int) and cap_min > 0:
-                    min_len = cap_min
-                if isinstance(cap_max, int) and cap_max > 0:
-                    max_len = cap_max
-    if min_len > max_len:
-        return DEFAULT_MIN_PASSCODE_LENGTH, DEFAULT_MAX_PASSCODE_LENGTH
-    return min_len, max_len
-
-
-def _validate_guest_passcode(passcode: str, device_data: dict | None) -> None:
-    """Validate guest passcode content and length."""
-    if not isinstance(passcode, str):
-        raise HomeAssistantError("Passcode must be a string of digits.")
-    value = passcode.strip()
-    if not value:
-        raise HomeAssistantError("Passcode is required.")
-    if not value.isdigit():
-        raise HomeAssistantError("Passcode must contain digits only.")
-    min_len, max_len = _passcode_limits(device_data)
-    if len(value) < min_len or len(value) > max_len:
-        raise HomeAssistantError(
-            f"Passcode length must be between {min_len} and {max_len} digits for this lock."
-        )
-
-
 def _register_services(hass: HomeAssistant) -> None:
     """Register integration services once per running Home Assistant instance."""
     if hass.services.has_service(DOMAIN, SERVICE_RESET_CONNECTION):
@@ -210,67 +131,12 @@ def _register_services(hass: HomeAssistant) -> None:
             _LOGGER.info("Reloading Nest Yale entry %s via service call", target_entry_id)
             await hass.config_entries.async_reload(target_entry_id)
 
-    async def handle_set_guest_passcode(call: ServiceCall) -> None:
-        entry_id = call.data.get("entry_id")
-        requested_device_id = call.data.get("device_id")
-        guest_user_id = call.data["guest_user_id"].strip()
-        passcode = call.data["passcode"].strip()
-        enabled = bool(call.data["enabled"])
-        if not guest_user_id:
-            raise HomeAssistantError("guest_user_id is required.")
-        coordinators = _resolve_target_coordinators(hass, entry_id)
-        for _, coordinator in coordinators.items():
-            target_ids = _resolve_target_device_ids(coordinator, requested_device_id)
-            for device_id in target_ids:
-                device_data = coordinator.data.get(device_id) if isinstance(coordinator.data, dict) else None
-                _validate_guest_passcode(passcode, device_data)
-                try:
-                    await coordinator.api_client.set_guest_passcode(
-                        device_id,
-                        guest_user_id,
-                        passcode,
-                        enabled=enabled,
-                    )
-                except ValueError as err:
-                    raise HomeAssistantError(str(err)) from err
-            await coordinator.async_refresh()
-
-    async def handle_delete_guest_passcode(call: ServiceCall) -> None:
-        entry_id = call.data.get("entry_id")
-        requested_device_id = call.data.get("device_id")
-        guest_user_id = call.data["guest_user_id"].strip()
-        if not guest_user_id:
-            raise HomeAssistantError("guest_user_id is required.")
-        coordinators = _resolve_target_coordinators(hass, entry_id)
-        for _, coordinator in coordinators.items():
-            target_ids = _resolve_target_device_ids(coordinator, requested_device_id)
-            for device_id in target_ids:
-                try:
-                    await coordinator.api_client.delete_guest_passcode(
-                        device_id,
-                        guest_user_id,
-                    )
-                except ValueError as err:
-                    raise HomeAssistantError(str(err)) from err
-            await coordinator.async_refresh()
-
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_RESET_CONNECTION,
         handle_reset_connection,
         schema=SERVICE_RESET_CONNECTION_SCHEMA,
-    )
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_SET_GUEST_PASSCODE,
-        handle_set_guest_passcode,
-        schema=SERVICE_SET_GUEST_PASSCODE_SCHEMA,
-    )
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_DELETE_GUEST_PASSCODE,
-        handle_delete_guest_passcode,
-        schema=SERVICE_DELETE_GUEST_PASSCODE_SCHEMA,
     )
 
 
@@ -278,13 +144,8 @@ def _unregister_services_if_idle(hass: HomeAssistant) -> None:
     """Remove integration services when no active config entries remain."""
     if _active_coordinators(hass):
         return
-    for service_name in (
-        SERVICE_RESET_CONNECTION,
-        SERVICE_SET_GUEST_PASSCODE,
-        SERVICE_DELETE_GUEST_PASSCODE,
-    ):
-        if hass.services.has_service(DOMAIN, service_name):
-            hass.services.async_remove(DOMAIN, service_name)
+    if hass.services.has_service(DOMAIN, SERVICE_RESET_CONNECTION):
+        hass.services.async_remove(DOMAIN, SERVICE_RESET_CONNECTION)
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
@@ -307,10 +168,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     cookies = entry.data.get("cookies")
 
     if not issue_token or not cookies:
-        _LOGGER.error("Missing required authentication credentials: issue_token=%s, cookies=%s",
-                      issue_token, cookies)
+        _LOGGER.error("Missing required authentication credentials")
         return False
 
+    conn = None
     try:
         _LOGGER.debug("Creating NestAPIClient")
         conn = await NestAPIClient.create(
@@ -341,10 +202,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.debug("Coordinator setup complete, initial data: %s", coordinator.data)
         if not coordinator.data:
             _LOGGER.warning("Initial data still empty; waiting for observer updates (entities will use last-known state)")
+    except asyncio.CancelledError:
+        if conn:
+            await conn.close()
+        raise
     except ConfigEntryAuthFailed as err:
+        if conn:
+            await conn.close()
         _LOGGER.warning("Authentication failed for entry %s: %s", entry.entry_id, err)
         raise
     except Exception as e:
+        if conn:
+            await conn.close()
         _LOGGER.error("Failed to initialize API client or coordinator: %s", e, exc_info=True)
         raise ConfigEntryNotReady(f"Failed to initialize: {e}") from e
 
@@ -369,7 +238,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     try:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         _LOGGER.debug("Successfully forwarded setup to platforms")
-    except Exception as e:
+    except (Exception, asyncio.CancelledError) as e:
+        hass.data[DOMAIN].pop(entry.entry_id, None)
+        await coordinator.async_unload()
+        _unregister_services_if_idle(hass)
+        if isinstance(e, asyncio.CancelledError):
+            raise
         _LOGGER.error("Failed to forward entry setups to platforms: %s", e, exc_info=True)
         return False
 

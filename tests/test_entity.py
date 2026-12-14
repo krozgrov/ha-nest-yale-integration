@@ -7,6 +7,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 import sys
 import unittest
+from unittest.mock import AsyncMock, patch
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -133,6 +134,50 @@ class FakeEntityRegistry:
     def async_get(self, entity_id):
         del entity_id
         return None
+
+
+class TestLockControls(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.coordinator = FakeCoordinator({"firmware_revision": "1.0"})
+        self.device = {"device_id": "DEVICE_1"}
+        self.states = SimpleNamespace(LOCKED="locked", UNLOCKED="unlocked")
+        modules = {
+            "homeassistant.core": SimpleNamespace(HomeAssistant=object, callback=lambda f: f),
+            "homeassistant.config_entries": SimpleNamespace(ConfigEntry=object),
+            "homeassistant.helpers.entity_platform": SimpleNamespace(AddEntitiesCallback=object),
+            "homeassistant.helpers.entity": SimpleNamespace(EntityCategory=SimpleNamespace(CONFIG="config")),
+            "homeassistant.exceptions": SimpleNamespace(HomeAssistantError=RuntimeError),
+            "homeassistant.components.lock": SimpleNamespace(LockEntity=object, LockState=self.states),
+            "homeassistant.components.switch": SimpleNamespace(
+                SwitchEntity=object, SwitchEntityDescription=SimpleNamespace
+            ),
+        }
+        self.enterContext(patch.dict(sys.modules, modules))
+
+    async def test_state_waits_for_a_reported_bolt_position(self):
+        from custom_components.nest_yale_lock.lock import NestYaleLock
+
+        lock = NestYaleLock(self.coordinator, self.device)
+        self.assertIsNone(lock.is_locked)
+        self.assertIsNone(lock.state)
+        for position, expected in ((False, "unlocked"), (True, "locked")):
+            lock._device_data["bolt_locked"] = position
+            self.assertIs(lock.is_locked, position)
+            self.assertEqual(lock.state, expected)
+
+    async def test_enable_waits_for_delay_and_preserves_reported_value(self):
+        from custom_components.nest_yale_lock.switch import NestYaleAutoRelockSwitch
+
+        update = self.coordinator.api_client.update_bolt_lock_settings = AsyncMock()
+        switch = NestYaleAutoRelockSwitch(self.coordinator, self.device)
+        with self.assertRaisesRegex(RuntimeError, "duration"):
+            await switch.async_turn_on()
+        update.assert_not_awaited()
+        switch._device_data["auto_relock_duration"] = 300
+        await switch.async_turn_on()
+        update.assert_awaited_once_with(
+            "DEVICE_1", auto_relock_on=True, auto_relock_duration=300, structure_id=None
+        )
 
 
 class TestNestYaleEntity(unittest.TestCase):
