@@ -28,13 +28,9 @@ Update to [2026.12.14](https://github.com/krozgrov/ha-nest-yale-integration/rele
 
 ---
 
-## 2026.12.12b1 – Token renewal and sign-in prompts (Beta)
+## 2026.12.11 – Integration icons
 
-- Retry rate limits, network failures and temporary Google or Nest errors with increasing delays.
-- Ask for fresh credentials when Google reports that the session has ended. An earlier logout no longer causes a later network error to appear as expired credentials.
-- Stop scheduled token renewals when Home Assistant unloads the integration.
-
-[2026.12.12b1](https://github.com/krozgrov/ha-nest-yale-integration/releases/tag/2026.12.12b1) is superseded by 2026.12.14.
+[2026.12.11](https://github.com/krozgrov/ha-nest-yale-integration/releases/tag/2026.12.11) added standard and high-resolution icons for Home Assistant 2026.3 and later.
 
 ---
 
