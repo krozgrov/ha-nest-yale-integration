@@ -174,7 +174,11 @@ def _install_runtime_stubs() -> None:
     config_entries_pkg.OptionsFlow = _OptionsFlow
     config_entries_pkg.ConfigEntry = _ConfigEntry
     core_pkg.callback = _callback
-    aiohttp_client_pkg.async_get_clientsession = lambda _hass: None
+    aiohttp_client_pkg.async_create_clientsession = lambda _hass, **kwargs: None
+    selector = types.ModuleType("homeassistant.helpers.selector")
+    selector.TextSelector = selector.TextSelectorConfig = dict
+    selector.TextSelectorType = types.SimpleNamespace(PASSWORD="password")
+    sys.modules[selector.__name__] = selector
     exceptions_pkg.ConfigEntryAuthFailed = _ConfigEntryAuthFailed
     homeassistant_pkg.config_entries = config_entries_pkg
     homeassistant_pkg.core = core_pkg
@@ -280,7 +284,9 @@ class TestProtobufCompat(unittest.TestCase):
 
         config_flow = import_module("custom_components.nest_yale_lock.config_flow")
 
-        self.assertIsNotNone(config_flow)
+        schema = config_flow.NestYaleConfigFlow._get_schema()
+        self.assertEqual(schema["issue_token"]["type"], "password")
+        self.assertEqual(schema["cookies"]["type"], "password")
         api_client = sys.modules["custom_components.nest_yale_lock.api_client"]
         protobuf_handler = sys.modules["custom_components.nest_yale_lock.protobuf_handler"]
         self.assertIs(

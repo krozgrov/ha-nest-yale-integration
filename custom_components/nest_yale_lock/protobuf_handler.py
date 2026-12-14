@@ -1258,7 +1258,9 @@ class NestProtobufHandler:
                 if entry_label:
                     trait_labels.setdefault(obj_id, {})[descriptor_name] = entry_label
 
-                trait_states.setdefault(obj_id, {})[descriptor_name] = merged_msg
+                # Retain only sanitized slot metadata for PIN updates.
+                if "UserPincodesSettingsTrait" not in descriptor_name:
+                    trait_states.setdefault(obj_id, {})[descriptor_name] = merged_msg
 
                 if "BoltLockTrait" in descriptor_name:
                     if not _is_device_lock_id(obj_id):
@@ -1304,11 +1306,14 @@ class NestProtobufHandler:
                             if user_pincode.HasField("pincodeCredentialEnabled"):
                                 enabled = bool(user_pincode.pincodeCredentialEnabled.value)
                             has_passcode = bool(getattr(user_pincode, "pincode", b""))
+                            user_pincode.ClearField("pincode")
                             sanitized_pincodes[str(int(slot))] = {
                                 "user_id": user_id,
                                 "enabled": enabled,
                                 "has_passcode": has_passcode,
                             }
+                        # Name discovery uses the remaining user IDs.
+                        trait_states.setdefault(obj_id, {})[descriptor_name] = merged_msg
                     except Exception:
                         sanitized_pincodes = {}
                     trait_key = f"{obj_id}:{type_url}"
@@ -1472,14 +1477,7 @@ class NestProtobufHandler:
         for obj_id in lock_device_ids:
             if not _is_device_lock_id(obj_id):
                 continue
-            locks_data["yale"].setdefault(
-                obj_id,
-                {
-                    "device_id": obj_id,
-                    "bolt_locked": True,
-                    "actuator_state": weave_security_pb2.BoltLockTrait.BOLT_ACTUATOR_STATE_OK,
-                },
-            )
+            locks_data["yale"].setdefault(obj_id, {"device_id": obj_id})
         self._known_lock_ids.update(lock_device_ids)
         if _LOGGER.isEnabledFor(logging.DEBUG) and locks_data.get("yale"):
             _LOGGER.debug(
@@ -1623,7 +1621,7 @@ class NestProtobufHandler:
 
     async def _process_message(self, message):
         if _LOGGER.isEnabledFor(logging.DEBUG):
-            _LOGGER.debug("Raw chunk (length=%d): %s", len(message), message.hex())
+            _LOGGER.debug("Received protobuf message (%d bytes)", len(message))
 
         if not message:
             _LOGGER.error("Empty protobuf message received.")
@@ -1879,15 +1877,8 @@ class NestProtobufHandler:
             locks_data["all_traits"] = all_traits
             # If we saw a lock device but no BoltLockTrait yet, seed a placeholder so entities can initialize
             for obj_id in lock_device_ids:
-                locks_data["yale"].setdefault(
-                    obj_id,
-                    {
-                        "device_id": obj_id,
-                        "bolt_locked": True,
-                        "actuator_state": weave_security_pb2.BoltLockTrait.BOLT_ACTUATOR_STATE_OK,
-                    },
-                )
-            _LOGGER.debug(f"Final lock data: {locks_data}")
+                locks_data["yale"].setdefault(obj_id, {"device_id": obj_id})
+            _LOGGER.debug("Parsed %d locks", len(locks_data["yale"]))
             return locks_data
 
         except DecodeError as e:
@@ -1902,11 +1893,6 @@ class NestProtobufHandler:
                 self._decode_warned = True
             if _LOGGER.isEnabledFor(logging.DEBUG):
                 _LOGGER.debug("DecodeError in StreamBody: %s", e)
-                if message:
-                    _LOGGER.debug(
-                        "Failed StreamBody payload (hex, first 200 bytes): %s",
-                        message[:200].hex(),
-                    )
             return locks_data
         except Exception as e:
             _LOGGER.error(f"Unexpected error processing message: {e}", exc_info=True)

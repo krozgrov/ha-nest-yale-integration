@@ -61,7 +61,6 @@ class NestYaleLock(NestYaleEntity, LockEntity):
         self._bolt_moving = False
         self._bolt_moving_to: bool | None = None
         self._attr_should_poll = False
-        self._state: LockState | None = None
         # Note: user_id and structure_id are now accessed via _get_device_attributes() in base class
         # Keeping these for backward compatibility with existing code that references them
         self._user_id = self._coordinator.api_client.user_id
@@ -82,8 +81,8 @@ class NestYaleLock(NestYaleEntity, LockEntity):
         )
 
     @property
-    def is_locked(self):
-        state = self._device_data.get("bolt_locked", False)
+    def is_locked(self) -> bool | None:
+        state = self._device_data.get("bolt_locked")
         _LOGGER.debug("is_locked check for %s: %s", self._attr_unique_id, state)
         return state
 
@@ -176,13 +175,13 @@ class NestYaleLock(NestYaleEntity, LockEntity):
         return ordered_attrs
 
     async def async_lock(self, **kwargs):
-        _LOGGER.debug("UI triggered async_lock for %s, kwargs: %s, current state: %s",
-                      self._attr_unique_id, kwargs, self.state)
+        _LOGGER.debug("UI triggered async_lock for %s, current state: %s",
+                      self._attr_unique_id, self.state)
         await self._send_command(True)
 
     async def async_unlock(self, **kwargs):
-        _LOGGER.debug("UI triggered async_unlock for %s, kwargs: %s, current state: %s",
-                      self._attr_unique_id, kwargs, self.state)
+        _LOGGER.debug("UI triggered async_unlock for %s, current state: %s",
+                      self._attr_unique_id, self.state)
         await self._send_command(False)
 
     async def _send_command(self, lock: bool):
@@ -207,12 +206,6 @@ class NestYaleLock(NestYaleEntity, LockEntity):
             _LOGGER.info("Sending %s command to %s (user_id=%s, structure_id=%s, device_id=%s)",
                           "lock" if lock else "unlock", self._attr_unique_id, self._user_id, self._structure_id, self._device_id)
             response = await self._coordinator.api_client.send_command(cmd_any, self._device_id, structure_id=self._structure_id)
-            response_hex = response.hex() if isinstance(response, bytes) else None
-            if response_hex is not None:
-                _LOGGER.debug("Lock command response: %s", response_hex)
-            else:
-                _LOGGER.debug("Lock command response (non-bytes): %s", response)
-            
             # Parse response to check for errors
             if isinstance(response, bytes) and response:
                 try:
@@ -265,7 +258,7 @@ class NestYaleLock(NestYaleEntity, LockEntity):
         new_data = self._coordinator.data.get(self._device_id)
         if new_data:
             old_state = self._device_data.copy()
-            old_bolt_locked = self._device_data.get("bolt_locked", False)
+            old_bolt_locked = self._device_data.get("bolt_locked")
             old_bolt_moving = self._bolt_moving
             old_bolt_moving_to = self._bolt_moving_to
             
@@ -287,10 +280,10 @@ class NestYaleLock(NestYaleEntity, LockEntity):
                 # Clear optimistic state when we get a real update
                 self._bolt_moving = False
             
-            new_bolt_locked = self._device_data.get("bolt_locked", False)
+            new_bolt_locked = self._device_data.get("bolt_locked")
 
             # Log a real lock/unlock only when the boolean locked state actually changes.
-            if old_bolt_locked != new_bolt_locked:
+            if old_bolt_locked is not None and new_bolt_locked is not None and old_bolt_locked != new_bolt_locked:
                 _LOGGER.info(
                     "Lock state changed for %s: %s -> %s",
                     self._attr_unique_id,
@@ -308,16 +301,6 @@ class NestYaleLock(NestYaleEntity, LockEntity):
                     self._attr_unique_id,
                     new_bolt_locked,
                 )
-            
-            # Set HA state based on actual lock state
-            if self.is_locked:
-                self._state = LockState.LOCKED
-            elif self.is_unlocking:
-                self._state = LockState.UNLOCKING
-            elif self.is_locking:
-                self._state = LockState.LOCKING
-            else:
-                self._state = LockState.UNLOCKED
             
             self.async_write_ha_state()
             _LOGGER.debug("Updated lock state for %s: old=%s, new=%s", self._attr_unique_id, old_state, self._device_data)
@@ -345,15 +328,16 @@ class NestYaleLock(NestYaleEntity, LockEntity):
         return available
 
     @property
-    def state(self) -> LockState:
+    def state(self) -> LockState | None:
         """Return the current lock state."""
         if self.is_locking:
             return LockState.LOCKING
         elif self.is_unlocking:
             return LockState.UNLOCKING
-        elif self.is_locked:
-            return LockState.LOCKED
-        return LockState.UNLOCKED
+        locked = self.is_locked
+        if locked is None:
+            return None
+        return LockState.LOCKED if locked else LockState.UNLOCKED
 
     async def async_update(self) -> None:
         """Update entity state."""

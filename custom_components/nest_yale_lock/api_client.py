@@ -6,7 +6,7 @@ import asyncio
 import jwt
 from contextlib import nullcontext
 from google.protobuf import any_pb2
-from .auth import NestAuthenticator
+from .auth import NestAuthenticator, SessionExpired, TokenUnavailable
 from .protobuf_handler import NestProtobufHandler
 from .protobuf_compat import (
     load_nest_rpc_pb2,
@@ -28,7 +28,7 @@ from .const import (
     GRPC_CODE_INTERNAL,
     API_TIMEOUT_SECONDS,
 )
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.exceptions import ConfigEntryAuthFailed
 
 v1_pb2 = load_nestlabs_gateway_v1_pb2()
@@ -119,17 +119,15 @@ class ConnectionShim:
 
     async def stream(self, api_url, headers, data, read_timeout=None):
         async with self.session.post(api_url, headers=headers, data=data) as response:
-            _LOGGER.debug(f"Response headers: {dict(response.headers)}")
             if response.status != 200:
                 # Raise a response error with status for upstream handling
-                body = await response.text()
-                _LOGGER.error(f"HTTP {response.status}: {body}")
+                _LOGGER.error("Nest HTTP error %s", response.status)
                 self.connected = False
                 raise aiohttp.ClientResponseError(
                     request_info=response.request_info,
                     history=(),
                     status=response.status,
-                    message=body,
+                    message="Nest request failed",
                     headers=response.headers,
                 )
             self.connected = True
@@ -138,12 +136,6 @@ class ConnectionShim:
                     chunk = await asyncio.wait_for(response.content.readany(), timeout=read_timeout)
                     if not chunk:
                         break
-                    if _LOGGER.isEnabledFor(logging.DEBUG):
-                        _LOGGER.debug(
-                            "Stream chunk received (length=%d): %s...",
-                            len(chunk),
-                            chunk[:100].hex(),
-                        )
                     yield chunk
             except asyncio.TimeoutError:
                 _LOGGER.warning("Stream read timed out; marking connection as closed")
@@ -159,14 +151,13 @@ class ConnectionShim:
                     response_data = await response.read()
                     _LOGGER.debug(f"Post response status: {response.status}, len(response)={len(response_data)}")
                     if response.status != 200:
-                        body = response_data.decode(errors="ignore")
-                        _LOGGER.error(f"HTTP {response.status}: {body}")
+                        _LOGGER.error("Nest HTTP error %s", response.status)
                         self.connected = False
                         raise aiohttp.ClientResponseError(
                             request_info=response.request_info,
                             history=(),
                             status=response.status,
-                            message=body,
+                            message="Nest request failed",
                             headers=response.headers,
                         )
         except asyncio.TimeoutError:
@@ -178,9 +169,9 @@ class ConnectionShim:
         return response_data
 
     async def close(self):
-        # Do not close HA-managed session; just mark as disconnected
+        # NestAPIClient owns the session.
         self.connected = False
-        _LOGGER.debug("ConnectionShim closed (session managed by HA)")
+        _LOGGER.debug("ConnectionShim closed")
 
 class NestAPIClient:
     def __init__(self, hass, issue_token, api_key, cookies, auth_failure_raises=False):
@@ -200,11 +191,14 @@ class NestAPIClient:
             "structure_id_v2": self._structure_id_v2,
         }
         self._last_observe_data_ts = None
-        # Use Home Assistant managed session
-        self.session = async_get_clientsession(hass)
+        # Each client owns its cookie jar. Home Assistant owns the connector.
+        self.session = async_create_clientsession(hass, auto_cleanup=False)
         self.connection = ConnectionShim(self.session)
         self._observe_payload = self._build_observe_payload()
         self._connect_failures = 0
+        self._auth_lock = asyncio.Lock()
+        self._closed = False
+        self.on_session_expired = None
         self._reauth_task = None
         self._auth_failure_raises = bool(auth_failure_raises)
         self._legacy_name_overrides = {}
@@ -428,38 +422,26 @@ class NestAPIClient:
         try:
             await self.authenticate()
             _LOGGER.debug("Setup completed successfully")
-        except Exception as e:
-            _LOGGER.error(f"Setup failed: {e}", exc_info=True)
+        except (Exception, asyncio.CancelledError) as e:
+            _LOGGER.error("Setup failed: %s", type(e).__name__)
             await self.close()
             raise
         finally:
             _LOGGER.debug("Exiting async_setup")
 
     async def authenticate(self):
-        _LOGGER.debug("Authenticating with Nest API")
-        try:
-            self.auth_data = await self.authenticator.authenticate(self.session)
-            if _LOGGER.isEnabledFor(logging.DEBUG):
-                _LOGGER.debug(
-                    "Auth data keys received: %s",
-                    list(self.auth_data.keys()) if isinstance(self.auth_data, dict) else type(self.auth_data),
-                )
-            if not self.auth_data or "access_token" not in self.auth_data:
-                # Check if the error was due to cookie expiration
-                error_msg = "Invalid authentication data received"
-                auth_failure = False
-                last_error = getattr(self.authenticator, "_last_error", None)
-                if last_error:
-                    last_error_msg = str(last_error)
-                    if "Cookie expired" in last_error_msg or "USER_LOGGED_OUT" in last_error_msg:
-                        error_msg = last_error_msg
-                        auth_failure = True
-                    elif isinstance(last_error, ValueError):
-                        error_msg = last_error_msg
-                        auth_failure = True
-                if auth_failure and self._auth_failure_raises:
-                    raise ConfigEntryAuthFailed(error_msg)
-                raise ValueError(error_msg)
+        async with self._auth_lock:
+            if self._closed:
+                raise TokenUnavailable("Client closed")
+            try:
+                auth_data = await self.authenticator.authenticate(self.session)
+            except SessionExpired as err:
+                if self._auth_failure_raises:
+                    raise ConfigEntryAuthFailed(str(err)) from err
+                raise
+            if self._closed:
+                raise TokenUnavailable("Client closed")
+            self.auth_data = auth_data
             self.access_token = self.auth_data["access_token"]
             self.transport_url = self.auth_data.get("urls", {}).get("transport_url")
             id_token = self.auth_data.get("id_token")
@@ -487,7 +469,7 @@ class NestAPIClient:
                     "No id_token in auth_data; derived user_id=%s from access token (may be None)",
                     self._user_id,
                 )
-            _LOGGER.info(f"Authenticated with access_token: {self.access_token[:10]}..., user_id: {self._user_id}, structure_id: {self._structure_id}")
+            _LOGGER.debug("Nest token exchange succeeded")
             # IMPORTANT: Do NOT block authentication on refresh_state().
             #
             # refresh_state() is a streaming call that can take up to API_TIMEOUT_SECONDS
@@ -503,26 +485,13 @@ class NestAPIClient:
             except asyncio.TimeoutError:
                 _LOGGER.debug("StructureId fetch timed out after 5s; will continue without explicit structure_id")
             except Exception as e:
-                _LOGGER.debug("StructureId fetch failed (continuing): %s", e)
+                _LOGGER.debug("StructureId fetch failed (continuing): %s", type(e).__name__)
             self.current_state["structure_id"] = self._structure_id
+            if self._closed:
+                return
             self._schedule_legacy_name_refresh("auth")
             # Schedule preemptive re-auth
             self._schedule_reauth()
-        except Exception as e:
-            _LOGGER.error(f"Authentication failed: {e}", exc_info=True)
-            if isinstance(e, ConfigEntryAuthFailed):
-                await self.close()
-                raise
-            error_msg = str(e)
-            auth_failure = False
-            if isinstance(e, ValueError) and (
-                "Cookie expired" in error_msg or "USER_LOGGED_OUT" in error_msg
-            ):
-                auth_failure = True
-            await self.close()
-            if auth_failure and self._auth_failure_raises:
-                raise ConfigEntryAuthFailed(error_msg) from e
-            raise
 
     async def fetch_structure_id(self):
         """Mimic Homebridge's REST call to get structureId."""
@@ -662,6 +631,7 @@ class NestAPIClient:
                         )
                         try:
                             await self.authenticate()
+                            headers["Authorization"] = f"Basic {self.access_token}"
                         except ConfigEntryAuthFailed:
                             raise
                         except Exception as auth_err:
@@ -819,6 +789,8 @@ class NestAPIClient:
                     # Remember the working URL (though we only have one now)
                     self.transport_url = base_url
                     break  # Exit candidate loop
+                except ConfigEntryAuthFailed:
+                    raise
                 except asyncio.TimeoutError:
                     elapsed = asyncio.get_event_loop().time() - last_data_time
                     _LOGGER.warning(
@@ -1024,13 +996,6 @@ class NestAPIClient:
         """Update BoltLockSettingsTrait via TraitBatchApi/BatchUpdateState."""
         if auto_relock_on is None and auto_relock_duration is None:
             return None
-        # Ensure token/ids are present
-        if not self.access_token:
-            await self.authenticate()
-
-        request_id = str(uuid.uuid4())
-        headers = self._build_observe_headers()
-
         cached = {}
         try:
             cached = (
@@ -1052,6 +1017,16 @@ class NestAPIClient:
             )
             return None
 
+        if auto_relock_on and auto_relock_duration is None:
+            raise ValueError("Wait for the lock to report its auto-lock duration before enabling it.")
+
+        # Ensure token/ids are present
+        if not self.access_token:
+            await self.authenticate()
+
+        request_id = str(uuid.uuid4())
+        headers = self._build_observe_headers()
+
         state_proto = weave_security_pb2.BoltLockSettingsTrait()
         existing = (
             self.current_state.get("traits", {})
@@ -1063,8 +1038,6 @@ class NestAPIClient:
                 state_proto.CopyFrom(existing)
             except Exception:
                 pass
-        if auto_relock_duration is None and auto_relock_on:
-            auto_relock_duration = 60
         if auto_relock_on is not None:
             state_proto.autoRelockOn = bool(auto_relock_on)
         if auto_relock_duration is not None:
@@ -1191,75 +1164,16 @@ class NestAPIClient:
                 pass
         return raw
 
-    def _user_pincodes_trait_label(self, device_id: str) -> str | None:
-        labels = self.current_state.get("trait_labels", {}).get(device_id, {})
-        label = labels.get("weave.trait.security.UserPincodesSettingsTrait")
-        if isinstance(label, str) and label.strip():
-            return label
-        return None
-
-    async def set_guest_passcode(
-        self,
-        device_id: str,
-        guest_user_id: str,
-        passcode: str,
-        *,
-        enabled: bool = True,
-    ):
-        """Set or update a guest passcode for a given guest user resource id."""
-        if not isinstance(guest_user_id, str) or not guest_user_id.strip():
-            raise ValueError("guest_user_id is required")
-        if not isinstance(passcode, str):
-            raise ValueError("passcode must be a string")
-        passcode_text = passcode.strip()
-        if not passcode_text.isdigit():
-            raise ValueError("passcode must contain digits only")
-
-        request = weave_security_pb2.UserPincodesSettingsTrait.SetUserPincodeRequest()
-        request.userPincode.userId.resourceId = guest_user_id.strip()
-        request.userPincode.pincode = passcode_text.encode("utf-8")
-        request.userPincode.pincodeCredentialEnabled.value = bool(enabled)
-
-        cmd_any = {
-            "command": {
-                "type_url": "type.nestlabs.com/weave.trait.security.UserPincodesSettingsTrait.SetUserPincodeRequest",
-                "value": request.SerializeToString(),
-            },
-        }
-        trait_label = self._user_pincodes_trait_label(device_id)
-        if trait_label:
-            cmd_any["traitLabel"] = trait_label
-        _LOGGER.info("Sending guest passcode update for device %s", device_id)
-        return await self.send_command(cmd_any, device_id, structure_id=self._structure_id)
-
-    async def delete_guest_passcode(self, device_id: str, guest_user_id: str):
-        """Delete a guest passcode for a given guest user resource id."""
-        if not isinstance(guest_user_id, str) or not guest_user_id.strip():
-            raise ValueError("guest_user_id is required")
-
-        request = weave_security_pb2.UserPincodesSettingsTrait.DeleteUserPincodeRequest()
-        request.userId.resourceId = guest_user_id.strip()
-
-        cmd_any = {
-            "command": {
-                "type_url": "type.nestlabs.com/weave.trait.security.UserPincodesSettingsTrait.DeleteUserPincodeRequest",
-                "value": request.SerializeToString(),
-            },
-        }
-        trait_label = self._user_pincodes_trait_label(device_id)
-        if trait_label:
-            cmd_any["traitLabel"] = trait_label
-        _LOGGER.info("Sending guest passcode delete for device %s", device_id)
-        return await self.send_command(cmd_any, device_id, structure_id=self._structure_id)
-
     async def close(self):
+        self._closed = True
+        self.session.detach()
+        task, self._reauth_task = self._reauth_task, None
+        if task and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         if self.connection and self.connection.connected:
             await self.connection.close()
             _LOGGER.debug("NestAPIClient connection closed")
-        # Cancel preemptive reauth task if running
-        if self._reauth_task and not self._reauth_task.done():
-            self._reauth_task.cancel()
-            self._reauth_task = None
         if self._legacy_name_task and not self._legacy_name_task.done():
             self._legacy_name_task.cancel()
             self._legacy_name_task = None
@@ -1718,25 +1632,31 @@ class NestAPIClient:
         return metadata
 
     def _schedule_reauth(self):
-        # Cancel existing timer
-        if self._reauth_task and not self._reauth_task.done():
+        """Only a successful exchange or a retry may start a renewal timer."""
+        if self._closed:
+            return
+        if self._reauth_task and self._reauth_task is not asyncio.current_task():
             self._reauth_task.cancel()
+        self._reauth_task = asyncio.create_task(self._renew_token())
 
-        async def _timer():
+    async def _renew_token(self):
+        delay = API_GOOGLE_REAUTH_MINUTES * 60
+        retry = 60
+        while not self._closed:
+            await asyncio.sleep(delay)
             try:
-                await asyncio.sleep(API_GOOGLE_REAUTH_MINUTES * 60)
-                _LOGGER.info("Preemptive reauthentication timer fired; renewing token")
-                await self.authenticate()
-            except asyncio.CancelledError:
-                pass
-            except Exception as e:
-                _LOGGER.warning(f"Preemptive reauthentication failed: {e}")
-            finally:
-                # Reschedule for the next cycle if not closed
-                if self.session and not self.session.closed:
-                    self._schedule_reauth()
-
-        self._reauth_task = asyncio.create_task(_timer())
+                await self.authenticate()  # Success schedules the next normal renewal.
+                return
+            except (ConfigEntryAuthFailed, SessionExpired):
+                _LOGGER.warning("Google reported no active session during renewal")
+                if self.on_session_expired and not self._closed:
+                    self.on_session_expired()
+                return
+            except Exception as err:
+                reason = str(err) if isinstance(err, TokenUnavailable) else type(err).__name__
+                delay = retry
+                retry = min(2 * retry, 900)
+                _LOGGER.warning("Token renewal failed (%s), retrying in %ss", reason, delay)
 
     def _note_connect_failure(self, err: Exception):
         # Increment on typical connection failures
@@ -1754,8 +1674,10 @@ class NestAPIClient:
             await self.connection.close()
         except Exception:
             pass
-        # Recreate lightweight wrapper using HA-managed session
-        self.session = async_get_clientsession(self.hass)
+        if self._closed:
+            return
+        self.session.detach()
+        self.session = async_create_clientsession(self.hass, auto_cleanup=False)
         self.connection = ConnectionShim(self.session)
         self._connect_failures = 0
         self.protobuf_handler.reset_stream_state()
@@ -1860,4 +1782,4 @@ class NestAPIClient:
             self._structure_id = await self.fetch_structure_id()
             self.current_state["structure_id"] = self._structure_id
         except Exception as err:
-            _LOGGER.debug("Structure id refresh after reauth failed: %s", err)
+            _LOGGER.debug("Structure id refresh after reauth failed: %s", type(err).__name__)

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+import asyncio
 import sys
 import types
 import unittest
+from unittest.mock import AsyncMock, Mock, call, patch
 
 try:
     from google.protobuf.any_pb2 import Any  # noqa: F401
@@ -60,18 +62,21 @@ class _ClientTimeout:
 
 
 class _ClientSession:
-    pass
+    closed = False
+
+    def detach(self):
+        self.closed = True
 
 
-def _async_get_clientsession(_hass):
-    return None
+def _async_create_clientsession(_hass, *, auto_cleanup):
+    return _ClientSession()
 
 
 class _ConfigEntryAuthFailed(Exception):
     pass
 
 
-aiohttp_client_pkg.async_get_clientsession = _async_get_clientsession
+aiohttp_client_pkg.async_create_clientsession = _async_create_clientsession
 exceptions_pkg.ConfigEntryAuthFailed = _ConfigEntryAuthFailed
 homeassistant_pkg.helpers = helpers_pkg
 helpers_pkg.aiohttp_client = aiohttp_client_pkg
@@ -139,6 +144,126 @@ class TestApiClientMetadata(unittest.TestCase):
         metadata = client.get_device_metadata("DEVICE_1")
 
         self.assertEqual("1.2-7", metadata["firmware_revision"])
+
+
+class _Response:
+    def __init__(self, status, data):
+        self.status = status
+        self.json = AsyncMock(return_value=data)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+
+@unittest.skipUnless(HAS_PROTOBUF, "google.protobuf runtime is required")
+class TestTokenRenewal(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.client = NestAPIClient(None, "private-url", None, "sid=private-cookie", True)
+        self.addAsyncCleanup(self.client.close)
+        self.session = self.client.session
+        self.session.get = Mock(return_value=_Response(200, {"access_token": "private-google"}))
+        self.session.post = Mock(return_value=_Response(200, {"jwt": "private-jwt"}))
+        self.client.fetch_structure_id = AsyncMock(return_value=None)
+        self.client._schedule_legacy_name_refresh = Mock()
+
+    async def test_transient_errors_back_off_without_reauth(self):
+        for method, status in (("get", 429), ("get", 503), ("post", 503), ("post", 401)):
+            with self.subTest(method=method, status=status), patch.object(
+                self.session, method, return_value=_Response(status, {"error": "private-body"})
+            ) as request, patch("asyncio.sleep") as sleep, self.assertLogs(level="DEBUG") as logs:
+                with self.assertRaisesRegex(API_CLIENT.TokenUnavailable, str(status)):
+                    await self.client.authenticate()
+                self.assertEqual(request.call_count, 3)
+                self.assertEqual(sleep.await_args_list, [call(15), call(30)])
+                self.assertNotIn("private-", str(logs.output))
+
+    async def test_logout_does_not_persist_across_attempts(self):
+        with patch("asyncio.sleep") as sleep:
+            for status, data in ((200, {"error": "USER_LOGGED_OUT"}), (401, {"detail": "No active session"})):
+                self.session.get.return_value = _Response(status, data)
+                with self.assertRaises(_ConfigEntryAuthFailed):
+                    await self.client.authenticate()
+            sleep.assert_not_awaited()
+            self.session.get.side_effect = _ClientError("private-url")
+            with self.assertLogs() as logs, self.assertRaises(API_CLIENT.TokenUnavailable) as error:
+                await self.client.authenticate()
+            self.assertNotIn("private-", str(logs.output) + str(error.exception))
+
+    async def test_malformed_response_recovers(self):
+        invalid = _Response(200, None)
+        invalid.json.side_effect = ValueError("private-body")
+        self.session.get.side_effect = [invalid, _Response(200, {}), self.session.get.return_value]
+        with patch("asyncio.sleep"), self.assertLogs(level="DEBUG") as logs:
+            await self.client.authenticate()
+        self.assertEqual(self.client.access_token, "private-jwt")
+        self.assertNotIn("private-", str(logs.output))
+
+    async def test_close_cancels_timer_and_detaches_session(self):
+        await self.client.authenticate()
+        timer = self.client._reauth_task
+        await asyncio.sleep(0)
+        await self.client.close()
+        self.assertTrue(timer.done())
+        self.assertIsNone(self.client._reauth_task)
+        self.assertTrue(self.session.closed)
+        self.client._schedule_reauth()
+        await self.client._reset_session()
+        self.assertIsNone(self.client._reauth_task)
+        self.assertIs(self.session, self.client.session)
+
+    async def test_sessions_are_independent_across_clients_and_resets(self):
+        other = NestAPIClient(None, "other", None, "sid=other")
+        self.addAsyncCleanup(other.close)
+        self.assertIsNot(self.session, other.session)
+        await self.client._reset_session()
+        self.assertTrue(self.session.closed)
+        self.assertFalse(other.session.closed)
+        self.assertIsNot(self.session, self.client.session)
+        self.assertIs(self.client.connection.session, self.client.session)
+
+    async def test_unknown_delay_prevents_auto_lock_write(self):
+        self.client.connection.post = AsyncMock()
+        with self.assertRaisesRegex(ValueError, "duration"):
+            await self.client.update_bolt_lock_settings("DEVICE_1", auto_relock_on=True)
+        self.client.connection.post.assert_not_awaited()
+        self.session.get.assert_not_called()
+
+    async def test_renewal_retries_then_resumes_normal_schedule(self):
+        self.client.on_session_expired = Mock()
+        self.session.get.side_effect = [TimeoutError()] * 3 + [self.session.get.return_value]
+        with patch("asyncio.sleep") as sleep, self.assertLogs():
+            await self.client._renew_token()
+            self.assertEqual(sleep.await_args_list, [call(3300), call(15), call(30), call(60)])
+        self.client.on_session_expired.assert_not_called()
+        self.assertIsNotNone(self.client._reauth_task)
+        self.assertEqual(self.client.access_token, "private-jwt")
+
+    async def test_confirmed_logout_stops_renewal_and_requests_reauth(self):
+        self.client.on_session_expired = Mock()
+        self.session.get.return_value = _Response(200, {"error": "USER_LOGGED_OUT"})
+        with patch("asyncio.sleep"), self.assertLogs():
+            await self.client._renew_token()
+        self.client.on_session_expired.assert_called_once_with()
+        self.assertIsNone(self.client._reauth_task)
+
+    async def test_close_during_renewal(self):
+        started = asyncio.Event()
+
+        async def pending(session):
+            started.set()
+            await asyncio.Event().wait()
+
+        self.client.authenticator.authenticate = pending
+        with patch.object(API_CLIENT, "API_GOOGLE_REAUTH_MINUTES", 0):
+            self.client._schedule_reauth()
+            task = self.client._reauth_task
+            await asyncio.wait_for(started.wait(), timeout=1)
+            await self.client.close()
+            self.assertTrue(task.cancelled())
+            self.assertIsNone(self.client._reauth_task)
 
 
 if __name__ == "__main__":

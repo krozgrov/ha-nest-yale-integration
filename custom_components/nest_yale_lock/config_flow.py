@@ -2,7 +2,9 @@ import logging
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
+from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
 from .api_client import NestAPIClient
+from .auth import TokenUnavailable
 from .const import (
     DOMAIN,
     CONF_ISSUE_TOKEN,
@@ -41,11 +43,13 @@ class NestYaleConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
                 return self.async_create_entry(title="Nest Yale", data=user_input)
 
+            except TokenUnavailable:
+                errors["base"] = "cannot_connect"
             except ValueError as e:
-                _LOGGER.error(f"Invalid credentials: {e}")
+                _LOGGER.error(f"Invalid credentials: {type(e).__name__}")
                 errors["base"] = "auth_failure"
             except Exception as e:
-                _LOGGER.error(f"Unexpected config flow error: {e}")
+                _LOGGER.error(f"Unexpected config flow error: {type(e).__name__}")
                 errors["base"] = "unknown_error"
 
         return self.async_show_form(
@@ -72,11 +76,13 @@ class NestYaleConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 )
                 await self.hass.config_entries.async_reload(reauth_entry.entry_id)
                 return self.async_abort(reason="reauth_successful")
+            except TokenUnavailable:
+                errors["base"] = "cannot_connect"
             except ValueError as err:
-                _LOGGER.error("Invalid credentials during reauth: %s", err)
+                _LOGGER.error("Invalid credentials during reauth: %s", type(err).__name__)
                 errors["base"] = "auth_failure"
             except Exception as err:
-                _LOGGER.error("Unexpected reauth error: %s", err)
+                _LOGGER.error("Unexpected reauth error: %s", type(err).__name__)
                 errors["base"] = "unknown_error"
 
         return self.async_show_form(
@@ -107,8 +113,12 @@ class NestYaleConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Return the data schema for the config flow form."""
         return vol.Schema(
             {
-                vol.Required(CONF_ISSUE_TOKEN): str,
-                vol.Required(CONF_COOKIES): str,
+                vol.Required(CONF_ISSUE_TOKEN): TextSelector(
+                    TextSelectorConfig(type=TextSelectorType.PASSWORD)
+                ),
+                vol.Required(CONF_COOKIES): TextSelector(
+                    TextSelectorConfig(type=TextSelectorType.PASSWORD)
+                ),
             }
         )
 

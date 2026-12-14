@@ -16,21 +16,25 @@ If you find this integration useful, consider supporting development.
 
 ---
 
+## 2026.12.14 – Access controls and lock state (Latest stable)
+
+- Only administrators can run `nest_yale_lock.reset_connection`. The guest PIN actions have been removed pending real-lock testing. Remove calls to `set_guest_passcode` and `delete_guest_passcode` from automations before upgrading.
+- Setup and reauthentication mask both credentials. Each entry has its own cookie jar. Logs omit login responses, token values and raw lock messages.
+- Temporary sign-in failures retry automatically. Unloading the integration stops token renewal.
+- The lock shows **Unknown** until Nest reports the bolt position. PIN-only updates preserve the last reported position.
+- If the auto-lock delay is unknown, wait for the lock to report it before turning on auto-lock. The integration no longer writes a one-minute default.
+
+Update to [2026.12.14](https://github.com/krozgrov/ha-nest-yale-integration/releases/tag/2026.12.14) through HACS and restart Home Assistant.
+
+---
+
 ## 2026.12.12b1 – Token renewal and sign-in prompts (Beta)
 
 - Retry rate limits, network failures and temporary Google or Nest errors with increasing delays.
 - Ask for fresh credentials when Google reports that the session has ended. An earlier logout no longer causes a later network error to appear as expired credentials.
 - Stop scheduled token renewals when Home Assistant unloads the integration.
 
-To test the [beta](https://github.com/krozgrov/ha-nest-yale-integration/releases/tag/2026.12.12b1), select `2026.12.12b1` in HACS and restart Home Assistant. If sign-in prompts return, report how long the session lasted in [issue #36](https://github.com/krozgrov/ha-nest-yale-integration/issues/36). Leave out cookies, tokens, URLs and full logs.
-
----
-
-## 2026.12.11 – Integration icons (Latest stable)
-
-- Add standard and high-resolution icons for Home Assistant 2026.3 and later.
-
-Update to [2026.12.11](https://github.com/krozgrov/ha-nest-yale-integration/releases/tag/2026.12.11) through HACS and restart Home Assistant.
+[2026.12.12b1](https://github.com/krozgrov/ha-nest-yale-integration/releases/tag/2026.12.12b1) is superseded by 2026.12.14.
 
 ---
 
@@ -79,6 +83,8 @@ Assign the lock to an area in Home Assistant. The integration keeps your choice 
 # **Configuration**
 
 ## Setup
+
+Follow the [homebridge-nest Google account instructions](https://github.com/chrisjshull/homebridge-nest#using-a-google-account) for the cookies method. Stop after copying `issueToken` and `cookies`. Paste them into Home Assistant as follows.
 
 1. Go to **Settings → Devices & Services → Add Integration**.
 2. Search for **Google Nest x Yale**.
