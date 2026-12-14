@@ -6,6 +6,8 @@
 
 Lock and unlock your Google Nest x Yale Lock from Home Assistant, check the battery and tamper sensors, and use lock activity in automations.
 
+**Install:** Search for **Google Nest x Yale** in **Settings → Marketplace**, or see the [installation options](#installation).
+
 ---
 
 ## Sponsor
@@ -24,7 +26,7 @@ If you find this integration useful, consider supporting development.
 - The lock shows **Unknown** until Nest reports the bolt position. PIN-only updates preserve the last reported position.
 - If the auto-lock delay is unknown, wait for the lock to report it before turning on auto-lock. The integration no longer writes a one-minute default.
 
-Update to [2026.12.14](https://github.com/krozgrov/ha-nest-yale-integration/releases/tag/2026.12.14) through HACS and restart Home Assistant.
+Update to [2026.12.14](https://github.com/krozgrov/ha-nest-yale-integration/releases/tag/2026.12.14) through Marketplace or HACS, then restart Home Assistant.
 
 ---
 
@@ -49,30 +51,31 @@ Assign the lock to an area in Home Assistant. The integration keeps your choice 
 
 ---
 
-# **Installation**
+# Installation
 
 ## Prerequisites
 
 1. A working Home Assistant installation.
 2. A Google account with access to your lock at [home.nest.com](https://home.nest.com/).
 
----
+## Home Assistant Marketplace (recommended)
 
-## Manual Installation
+1. In Home Assistant 2026.11 or later, open **Settings → Marketplace** as an administrator.
+2. Search for **Google Nest x Yale** and open the result.
+3. Select **Install** and confirm. Restart Home Assistant if prompted.
+4. Continue to [Configuration](#configuration) if setup does not open automatically.
 
-1. Download the source ZIP from the [stable release](https://github.com/krozgrov/ha-nest-yale-integration/releases/latest).
-2. Extract the archive and copy the entire `custom_components/nest_yale_lock` folder into your Home Assistant configuration directory. The manifest should be at `custom_components/nest_yale_lock/manifest.json` under that directory.
-3. Restart Home Assistant.
+## HACS
 
----
+If your Home Assistant installation uses HACS, open **HACS**, search for **Google Nest x Yale**, select the integration, and choose **Download**. Restart Home Assistant, then continue to [Configuration](#configuration).
 
-## HACS Installation
+The integration is in the default catalog. You do not need to add a custom repository.
 
-1. Open **HACS → Integrations**.
-2. Select **⋮ → Custom repositories**.
-3. Add `https://github.com/krozgrov/ha-nest-yale-integration` under **Integration**.
-4. Search for **Google Nest x Yale** and select **Download**.
-5. Restart Home Assistant.
+## Manual installation
+
+1. Download the source ZIP from the [latest stable release](https://github.com/krozgrov/ha-nest-yale-integration/releases/latest).
+2. Extract it and copy the entire `custom_components/nest_yale_lock` folder into the `custom_components` directory of your Home Assistant configuration.
+3. Restart Home Assistant, then continue to [Configuration](#configuration).
 
 ---
 
