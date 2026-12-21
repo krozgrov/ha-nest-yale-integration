@@ -266,5 +266,80 @@ class TestTokenRenewal(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(self.client._reauth_task)
 
 
+@unittest.skipUnless(HAS_PROTOBUF, "google.protobuf runtime is required")
+class TestSeparateGatewayPool(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from google.protobuf import descriptor_pool, message_factory
+
+        # Model Nest Legacy loading the gateway and Any in a separate pool.
+        pool = descriptor_pool.DescriptorPool()
+        loaded = set()
+
+        def register(file):
+            if file.name in loaded:
+                return
+            for dependency in file.dependencies:
+                register(dependency)
+            pool.AddSerializedFile(file.serialized_pb)
+            loaded.add(file.name)
+
+        self.gateway = API_CLIENT.v1_pb2
+        register(self.gateway.ResourceCommand.DESCRIPTOR.file)
+        isolated = types.SimpleNamespace()
+        for name, descriptor in self.gateway.DESCRIPTOR.message_types_by_name.items():
+            cls = message_factory.GetMessageClass(pool.FindMessageTypeByName(descriptor.full_name))
+            setattr(isolated, name, cls)
+        self.assertIsNot(type(isolated.ResourceCommand().command), Any)
+        gateway_patch = patch.object(API_CLIENT, "v1_pb2", isolated)
+        gateway_patch.start()
+        self.addCleanup(gateway_patch.stop)
+
+        self.client = NestAPIClient(None, "url", None, "cookie", True)
+        self.addAsyncCleanup(self.client.close)
+        self.client.access_token = "test"
+        self.client._candidate_bases = Mock(return_value=["https://example.invalid"])
+        self.client.connection.post = AsyncMock(return_value=b"")
+        self.client._parse_v1_operation_status = Mock(return_value=(0, None))
+
+    async def test_lock_and_unlock(self):
+        bolt = API_CLIENT.weave_security_pb2.BoltLockTrait
+        for state in (bolt.BOLT_STATE_EXTENDED, bolt.BOLT_STATE_RETRACTED):
+            change = bolt.BoltLockChangeRequest(state=state)
+            url = "type.nestlabs.com/" + change.DESCRIPTOR.full_name
+            for value in (change, change.SerializeToString()):
+                await self.client.send_command(
+                    {"traitLabel": "bolt_lock", "command": {"type_url": url, "value": value}},
+                    "DEVICE",
+                )
+                data = self.client.connection.post.await_args.args[2]
+                request = self.gateway.SendCommandRequest.FromString(data)
+                command, = request.resourceCommands
+                self.assertEqual(command.traitLabel, "bolt_lock")
+                self.assertEqual(command.command.type_url, url)
+                self.assertEqual(command.command.value, change.SerializeToString())
+
+    async def test_standard_and_enhanced_settings(self):
+        enhanced = API_CLIENT.nest_security_pb2.EnhancedBoltLockSettingsTrait
+        standard = API_CLIENT.weave_security_pb2.BoltLockSettingsTrait
+        name = enhanced.DESCRIPTOR.full_name
+        self.client.current_state = {
+            "traits": {"DEVICE": {name: enhanced()}},
+            "trait_labels": {"DEVICE": {name: "enhanced"}},
+        }
+        await self.client.update_bolt_lock_settings(
+            "DEVICE", auto_relock_on=True, auto_relock_duration=60
+        )
+        calls = self.client.connection.post.await_args_list
+        self.assertEqual(len(calls), 2)
+        for sent, label, trait in zip(calls, ["enhanced", "bolt_lock_settings"], [enhanced, standard]):
+            batch = self.gateway.BatchUpdateStateRequest.FromString(sent.args[2])
+            update, = batch.batchUpdateStateRequest
+            self.assertEqual(update.traitRequest.traitLabel, label)
+            self.assertEqual(update.state.type_url, "type.nestlabs.com/" + trait.DESCRIPTOR.full_name)
+            settings = trait.FromString(update.state.value)
+            self.assertTrue(settings.autoRelockOn)
+            self.assertEqual(settings.autoRelockDuration.seconds, 60)
+
+
 if __name__ == "__main__":
     unittest.main()
