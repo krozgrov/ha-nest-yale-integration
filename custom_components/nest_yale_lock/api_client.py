@@ -5,7 +5,6 @@ import aiohttp
 import asyncio
 import jwt
 from contextlib import nullcontext
-from google.protobuf import any_pb2
 from .auth import NestAuthenticator, SessionExpired, TokenUnavailable
 from .protobuf_handler import NestProtobufHandler
 from .protobuf_compat import (
@@ -861,12 +860,13 @@ class NestAPIClient:
             "Origin": "https://home.nest.com",
         }
 
-        cmd_any = any_pb2.Any()
-        cmd_any.type_url = command["command"]["type_url"]
-        cmd_any.value = command["command"]["value"] if isinstance(command["command"]["value"], bytes) else command["command"]["value"].SerializeToString()
-
+        # The gateway may use a different protobuf pool. Populate its own Any.
         resource_command = v1_pb2.ResourceCommand()
-        resource_command.command.CopyFrom(cmd_any)
+        payload = command["command"]["value"]
+        resource_command.command.type_url = command["command"]["type_url"]
+        resource_command.command.value = (
+            payload if isinstance(payload, bytes) else payload.SerializeToString()
+        )
         if command.get("traitLabel"):
             resource_command.traitLabel = command["traitLabel"]
         request = v1_pb2.SendCommandRequest(
@@ -1043,10 +1043,6 @@ class NestAPIClient:
         if auto_relock_duration is not None:
             state_proto.autoRelockDuration.seconds = int(auto_relock_duration)
 
-        any_state = any_pb2.Any()
-        # Match Nest style type_url prefix for compatibility
-        any_state.Pack(state_proto, type_url_prefix="type.nestlabs.com")
-
         async def _post_update(update_request, trait_name):
             batch_req = v1_pb2.BatchUpdateStateRequest(
                 batchUpdateStateRequest=[update_request],
@@ -1113,16 +1109,14 @@ class NestAPIClient:
                 enhanced_state.autoRelockOn = bool(auto_relock_on)
             if auto_relock_duration is not None:
                 enhanced_state.autoRelockDuration.seconds = int(auto_relock_duration)
-            enhanced_any = any_pb2.Any()
-            enhanced_any.Pack(enhanced_state, type_url_prefix="type.nestlabs.com")
             enhanced_req = v1_pb2.TraitUpdateStateRequest(
                 traitRequest=v1_pb2.TraitRequest(
                     resourceId=device_id,
                     traitLabel=enhanced_label,
                     requestId=str(uuid.uuid4()),
                 ),
-                state=enhanced_any,
             )
+            enhanced_req.state.Pack(enhanced_state, type_url_prefix="type.nestlabs.com")
             try:
                 await _post_update(enhanced_req, "enhanced_bolt_lock_settings")
                 try:
@@ -1140,8 +1134,8 @@ class NestAPIClient:
                 traitLabel="bolt_lock_settings",
                 requestId=request_id,
             ),
-            state=any_state,
         )
+        update_req.state.Pack(state_proto, type_url_prefix="type.nestlabs.com")
 
         raw, success = await _post_update(update_req, "bolt_lock_settings")
         if success:

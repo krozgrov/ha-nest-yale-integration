@@ -18,7 +18,15 @@ If you find this integration useful, consider supporting development.
 
 ---
 
-## 2026.12.14 – Access controls and lock state (Latest stable)
+## 2026.12.22 – Lock commands with Nest Legacy (Latest stable)
+
+Fixes a protobuf error that could prevent locking and unlocking from Home Assistant even while manual changes appeared correctly. The fix also covers auto-relock settings.
+
+Update to [2026.12.22](https://github.com/krozgrov/ha-nest-yale-integration/releases/tag/2026.12.22) through Marketplace or HACS, then restart Home Assistant. You can remove the manual workaround by installing this update.
+
+---
+
+## 2026.12.14 – Access controls and lock state
 
 - Only administrators can run `nest_yale_lock.reset_connection`. The guest PIN actions have been removed pending real-lock testing. Remove calls to `set_guest_passcode` and `delete_guest_passcode` from automations before upgrading.
 - Setup and reauthentication mask both credentials. Each entry has its own cookie jar. Logs omit login responses, token values and raw lock messages.
@@ -26,13 +34,7 @@ If you find this integration useful, consider supporting development.
 - The lock shows **Unknown** until Nest reports the bolt position. PIN-only updates preserve the last reported position.
 - If the auto-lock delay is unknown, wait for the lock to report it before turning on auto-lock. The integration no longer writes a one-minute default.
 
-Update to [2026.12.14](https://github.com/krozgrov/ha-nest-yale-integration/releases/tag/2026.12.14) through Marketplace or HACS, then restart Home Assistant.
-
----
-
-## 2026.12.11 – Integration icons
-
-[2026.12.11](https://github.com/krozgrov/ha-nest-yale-integration/releases/tag/2026.12.11) added standard and high-resolution icons for Home Assistant 2026.3 and later.
+[2026.12.14 release notes](https://github.com/krozgrov/ha-nest-yale-integration/releases/tag/2026.12.14)
 
 ---
 
